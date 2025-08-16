@@ -1,322 +1,270 @@
 #ifdef __APPLE__
 // NOLINTBEGIN
-    #include <fwfinder.hpp>
-    #include <usbdef.hpp>
+#include <fwfinder.hpp>
+#include <usbdef.hpp>
 
-    #include <IOKit/IOKitLib.h>
-    #include <IOKit/usb/IOUSBLib.h>
-    #include <IOKit/usb/USBSpec.h>
-    #include <CoreFoundation/CoreFoundation.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#include <IOKit/usb/IOUSBLib.h>
+#include <IOKit/usb/USBSpec.h>
+#include <IOKit/serial/IOSerialKeys.h>
+#include <sys/mount.h>
+#include <functional>
 
-    #include <expected>
-    #include <string>
-    #include <iostream>
-    #include <cassert>
-    #include <sstream>
-    #include <map>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <expected>
+#include <glob.h>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <vector>
 
+// Helper to convert CFStringRef to std::string
 auto cfstrAsString(CFStringRef string_ref) noexcept -> std::string {
     if (string_ref == nullptr) {
-        return std::string();
+        return {};
     }
-
     CFIndex length = CFStringGetLength(string_ref);
-    CFRange range = CFRangeMake(0, length);
-    CFIndex buffer_size = CFStringGetMaximumSizeForEncoding(length, kCFStringEncodingUTF8) + 1;
-    char* buffer = new char[buffer_size];
-
-    if (CFStringGetCString(string_ref, buffer, buffer_size, kCFStringEncodingUTF8)) {
-        std::string result(buffer);
-        delete[] buffer;
-        return result;
-    } else {
-        delete[] buffer;
-        return std::string();
+    if (length == 0) {
+        return {};
     }
+    auto buffer = std::make_unique<char[]>(length + 1);
+    if (!CFStringGetCString(string_ref, buffer.get(), length + 1, kCFStringEncodingUTF8)) {
+        return {};
+    }
+    return buffer.get();
 }
 
-// Helper to convert char strings to std::string
-auto _toString(const char* value) noexcept -> std::string {
-    std::string strValue = value ? value : "";
-    return strValue;
-}
-
-auto getPropertyAsInt(io_service_t& usbDevice, CFStringRef propertyName)
-    -> std::optional<uint32_t> {
-    uint32_t value = 0;
-    if (auto res = (CFNumberRef
-        )IORegistryEntryCreateCFProperty(usbDevice, propertyName, kCFAllocatorDefault, 0);
-        !res)
-    {
+// Helper to get a property from an I/O Kit service
+template <typename T>
+auto getProperty(io_service_t service, CFStringRef prop) -> std::optional<T> {
+    CFTypeRef prop_ref =
+        IORegistryEntryCreateCFProperty(service, prop, kCFAllocatorDefault, kNilOptions);
+    if (!prop_ref) {
         return std::nullopt;
-    } else if (!CFNumberGetValue(res, kCFNumberSInt32Type, &value)) {
-        CFRelease(res);
-        return std::nullopt;
-    } else {
-        CFRelease(res);
     }
-    return value;
-}
 
-auto getPropertyAsStr(io_service_t& usbDevice, CFStringRef propertyName)
-    -> std::optional<std::string> {
-    std::string value(1024, '\0');
-    assert(value.capacity() >= 1024);
-    if (CFStringRef res = (CFStringRef
-        )IORegistryEntryCreateCFProperty(usbDevice, propertyName, kCFAllocatorDefault, 0);
-        !res)
-    {
-        return std::nullopt;
-    } else if (!CFStringGetCString(res, &value[0], 1024, kCFStringEncodingUTF8)) {
-        CFRelease(res);
-        return std::nullopt;
-    } else {
-        CFRelease(res);
-        value = value.c_str();
-    }
-    return value;
-}
-
-auto findSerialPort(io_object_t entry, int level) noexcept
-    -> std::expected<std::string, std::string> {
-    io_iterator_t children;
-    if (IORegistryEntryGetChildIterator(entry, kIOServicePlane, &children) != KERN_SUCCESS) {
-        return std::unexpected("IORegistryEntryGetChildIterator() failed");
-    }
-    io_object_t child;
-    std::string serialPort;
-    while ((child = IOIteratorNext(children)) && serialPort.empty()) {
-        io_name_t className;
-        if (auto result = IOObjectGetClass(child, className); result != KERN_SUCCESS) {
-            continue;
+    T value {};
+    bool success = false;
+    if constexpr (std::is_same_v<T, std::string>) {
+        if (CFGetTypeID(prop_ref) == CFStringGetTypeID()) {
+            value = cfstrAsString((CFStringRef)prop_ref);
+            success = true;
         }
+    } else if constexpr (std::is_integral_v<T>) {
+        if (CFGetTypeID(prop_ref) == CFNumberGetTypeID()) {
+            success = CFNumberGetValue((CFNumberRef)prop_ref, kCFNumberSInt64Type, &value);
+        }
+    }
 
-        // Uncomment if you want to print the tree
-        // for (int i = 0; i < level; i++) printf("  ");
-        // printf("Class: %s\n", className);
+    CFRelease(prop_ref);
+    if (success) {
+        return value;
+    }
+    return std::nullopt;
+}
 
-        if (strcmp(className, "IOSerialBSDClient") != 0) {
-            if (auto result = findSerialPort(child, level + 1); result.has_value()) {
-                IOObjectRelease(child);
-                return result.value();
+struct SerialPortInfo {
+    std::string path;
+    int64_t vid = 0;
+    int64_t pid = 0;
+    std::string serial;
+};
+
+// Finds all serial ports and gathers their USB VID/PID and serial number.
+auto getAllSerialPorts() -> std::vector<SerialPortInfo> {
+    std::vector<SerialPortInfo> ports;
+    glob_t glob_result;
+    const char* patterns[] = { "/dev/cu.usb*", "/dev/tty.usb*" };
+
+    for (const char* pattern : patterns) {
+        if (glob(pattern, 0, nullptr, &glob_result) == 0) {
+            for (size_t i = 0; i < glob_result.gl_pathc; ++i) {
+                ports.push_back({ .path = glob_result.gl_pathv[i] });
             }
-            IOObjectRelease(child);
-            continue;
         }
-        CFTypeRef calloutPath = IORegistryEntryCreateCFProperty(
-            child,
-            CFSTR("IOCalloutDevice"),
-            kCFAllocatorDefault,
-            0
-        );
-        if (calloutPath && CFGetTypeID(calloutPath) == CFStringGetTypeID()) {
-            char path[256] {};
-            CFStringGetCString((CFStringRef)calloutPath, path, sizeof(path), kCFStringEncodingUTF8);
-            // printf("✅ Found serial device: %s\n", path);
-            serialPort = path;
-        }
-        if (calloutPath) {
-            CFRelease(calloutPath);
-        }
-
-        IOObjectRelease(child);
+        globfree(&glob_result);
     }
-    IOObjectRelease(children);
-    if (serialPort.empty()) {
-        return std::unexpected("Serial Port no found");
-    } else {
-        return serialPort;
-    }
-}
 
-auto findStoragePah(io_object_t entry, int level) noexcept
-    -> std::expected<std::string, std::string> {
-    io_iterator_t children;
-    if (IORegistryEntryGetChildIterator(entry, kIOServicePlane, &children) != KERN_SUCCESS) {
-        return std::unexpected("IORegistryEntryGetChildIterator() failed");
+    CFMutableDictionaryRef matchingDict = IOServiceMatching(kIOSerialBSDServiceValue);
+    if (!matchingDict) {
+        return ports;
     }
-    io_object_t child;
-    std::string storagePath;
-    while ((child = IOIteratorNext(children)) && storagePath.empty()) {
-        io_name_t className;
-        if (auto result = IOObjectGetClass(child, className); result != KERN_SUCCESS) {
-            continue;
+
+    io_iterator_t iter;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, matchingDict, &iter) != KERN_SUCCESS) {
+        return ports;
+    }
+
+    io_service_t service;
+    while ((service = IOIteratorNext(iter))) {
+        std::string path;
+        if (auto callout = getProperty<std::string>(service, CFSTR(kIOCalloutDeviceKey));
+            callout.has_value()) {
+            path = callout.value();
+        } else if (auto dialin = getProperty<std::string>(service, CFSTR(kIODialinDeviceKey));
+                   dialin.has_value()) {
+            path = dialin.value();
         }
 
-        // Uncomment if you want to print the tree
-        // for (int i = 0; i < level; i++) printf("  ");
-        // printf("Class: %s\n", className);
-
-        if (strcmp(className, "IOMedia") != 0) {
-            if (auto result = findStoragePah(child, level + 1); result.has_value()) {
-                IOObjectRelease(child);
-                return result.value();
-            }
-            IOObjectRelease(child);
-            continue;
-        }
-        CFTypeRef whole =
-            IORegistryEntryCreateCFProperty(child, CFSTR("Whole"), kCFAllocatorDefault, 0);
-        if (whole && CFGetTypeID(whole) == CFBooleanGetTypeID()
-            && CFBooleanGetValue((CFBooleanRef)whole))
-        {
-            CFTypeRef bsdName =
-                IORegistryEntryCreateCFProperty(child, CFSTR("BSD Name"), kCFAllocatorDefault, 0);
-            if (bsdName && CFGetTypeID(bsdName) == CFStringGetTypeID()) {
-                char path[128];
-                CFStringGetCString((CFStringRef)bsdName, path, sizeof(path), kCFStringEncodingUTF8);
-                // printf("✅ Found mass storage: /dev/%s\n", path);
-                storagePath = "/dev/" + std::string(path);
-
-                // Shell out to diskutil to get the mount point
-                std::stringstream ss;
-                ss << "diskutil info " << storagePath
-                   << "s1 | awk -F': *' '/Mount Point/ { print $2 }'";
-                FILE* fp = popen(ss.str().c_str(), "r");
-                if (fp) {
-                    char mountPath[256] {};
-                    if (fgets(mountPath, sizeof(mountPath), fp)) {
-                        mountPath[strcspn(mountPath, "\n")] = 0; // Trim newline
-                        if (strlen(mountPath) > 0) {
-                            // printf("   📂 Mount Point: %s\n", mountPath);
-                            storagePath = mountPath;
+        for (auto& port : ports) {
+            if (port.path == path) {
+                io_registry_entry_t parent;
+                if (IORegistryEntryGetParentEntry(service, kIOServicePlane, &parent)
+                    == KERN_SUCCESS) {
+                    io_registry_entry_t usb_device = parent;
+                    while (usb_device) {
+                        if (IOObjectConformsTo(usb_device, kIOUSBDeviceClassName)) {
+                            port.vid = getProperty<int64_t>(usb_device, CFSTR("idVendor")).value_or(0);
+                            port.pid = getProperty<int64_t>(usb_device, CFSTR("idProduct")).value_or(0);
+                            port.serial =
+                                getProperty<std::string>(usb_device, CFSTR("USB Serial Number"))
+                                    .value_or("");
+                            IOObjectRelease(usb_device);
+                            break;
                         }
+                        io_registry_entry_t next_parent;
+                        IORegistryEntryGetParentEntry(usb_device, kIOServicePlane, &next_parent);
+                        IOObjectRelease(usb_device);
+                        usb_device = next_parent;
                     }
-                    pclose(fp);
                 }
             }
-            if (bsdName) {
-                CFRelease(bsdName);
-            }
         }
-        IOObjectRelease(child);
+        IOObjectRelease(service);
     }
-    IOObjectRelease(children);
-    if (storagePath.empty()) {
-        return std::unexpected("Storage path no found");
-    } else {
-        return storagePath;
-    }
+    IOObjectRelease(iter);
+
+    return ports;
 }
 
 auto Fw::find_all() noexcept -> std::expected<Fw::FreeWiliDevices, std::string> {
-    // Initialization to loop USB devices
-    CFMutableDictionaryRef matchingDict;
-    if (matchingDict = IOServiceMatching(kIOUSBDeviceClassName); !matchingDict) {
+    auto serialPorts = getAllSerialPorts();
+
+    CFMutableDictionaryRef matchingDict = IOServiceMatching(kIOUSBDeviceClassName);
+    if (!matchingDict) {
         return std::unexpected("IOServiceMatching() Failure");
     }
+
     io_iterator_t iter;
-    if (auto res = IOServiceGetMatchingServices(kIOMainPortDefault, matchingDict, &iter);
-        res != KERN_SUCCESS)
-    {
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, matchingDict, &iter) != KERN_SUCCESS) {
         std::stringstream ss;
-        ss << "IOServiceGetMatchingServices() Failure: " << res;
+        ss << "IOServiceGetMatchingServices() Failure: " << std::hex << iter;
         return std::unexpected(ss.str());
     }
-    // Iterate over all the USB devices
-    io_service_t usbDevice;
+
     std::map<std::string, std::vector<USBDevice>> containerDevices;
+    io_service_t usbDevice;
     while ((usbDevice = IOIteratorNext(iter))) {
-        //io_name_t deviceName;
-        std::string deviceName(128, '\0');
-        assert(deviceName.capacity() >= 128);
-        if (auto res = IORegistryEntryGetName(usbDevice, &deviceName[0]); res != KERN_SUCCESS) {
+        auto vid = getProperty<int64_t>(usbDevice, CFSTR("idVendor"));
+        auto pid = getProperty<int64_t>(usbDevice, CFSTR("idProduct"));
+
+        if (!vid.has_value() || !pid.has_value() || !Fw::is_vid_pid_whitelisted(vid.value(), pid.value())) {
             IOObjectRelease(usbDevice);
             continue;
         }
-        deviceName = deviceName.c_str();
 
-        // Get the VID/PID and filter it
-        uint16_t vid = 0;
-        if (auto result = getPropertyAsInt(usbDevice, CFSTR("idVendor")); result.has_value()) {
-            vid = result.value();
-        }
-        uint16_t pid = 0;
-        if (auto result = getPropertyAsInt(usbDevice, CFSTR("idProduct")); result.has_value()) {
-            pid = result.value();
-        }
-        if (!Fw::is_vid_pid_whitelisted(vid, pid)) {
-            IOObjectRelease(usbDevice);
-            continue;
-        }
-        uint32_t addr = 0;
-        if (auto result = getPropertyAsInt(usbDevice, CFSTR("locationID")); result.has_value()) {
-            addr = result.value();
-        }
-
-        std::string containerId;
-        if (auto result = getPropertyAsStr(usbDevice, CFSTR("kUSBContainerID")); result.has_value())
-        {
-            containerId = result.value();
-        }
-        std::string manuName;
-        if (auto result = getPropertyAsStr(usbDevice, CFSTR("USB Vendor Name")); result.has_value())
-        {
-            manuName = result.value();
-        }
-        std::string productName;
-        if (auto result = getPropertyAsStr(usbDevice, CFSTR("USB Product Name"));
-            result.has_value())
-        {
-            productName = result.value();
-        }
-        std::string serial;
-        if (auto result = getPropertyAsStr(usbDevice, CFSTR("USB Serial Number"));
-            result.has_value())
-        {
-            serial = result.value();
-        }
+        auto serial = getProperty<std::string>(usbDevice, CFSTR("USB Serial Number")).value_or("");
+        auto manuName = getProperty<std::string>(usbDevice, CFSTR("USB Vendor Name")).value_or("");
+        auto productName = getProperty<std::string>(usbDevice, CFSTR("USB Product Name")).value_or("");
+        auto addr = getProperty<int64_t>(usbDevice, CFSTR("locationID")).value_or(0);
+        auto containerId = getProperty<std::string>(usbDevice, CFSTR("kUSBContainerID")).value_or("");
 
         std::optional<std::string> serialPort;
-        if (auto result = findSerialPort(usbDevice, 0); result.has_value()) {
-            serialPort = result.value();
+        for (const auto& port : serialPorts) {
+            if (port.vid == vid.value() && port.pid == pid.value() && (port.serial.empty() || port.serial == serial)) {
+                serialPort = port.path;
+                break;
+            }
         }
 
-        std::optional<std::string> storagePath;
-        std::vector<std::string> storagePaths;
-        if (auto result = findStoragePah(usbDevice, 0); result.has_value()) {
-            storagePath = result.value();
-            storagePaths.push_back(result.value());
+        std::optional<std::vector<std::string>> storagePaths;
+        std::vector<std::string> bsdNames;
+        std::function<void(io_service_t)> findBsdNamesRecursive =
+            [&](io_service_t service) {
+            if (IOObjectConformsTo(service, "IOMedia")) {
+                CFBooleanRef leafRef = (CFBooleanRef)IORegistryEntryCreateCFProperty(
+                    service, CFSTR("Leaf"), kCFAllocatorDefault, 0);
+                bool isLeaf = false;
+                if (leafRef) {
+                    isLeaf = CFBooleanGetValue(leafRef);
+                    CFRelease(leafRef);
+                }
+
+                if (isLeaf) {
+                    if (auto name = getProperty<std::string>(service, CFSTR("BSD Name"))) {
+                        bsdNames.push_back(name.value());
+                    }
+                }
+            }
+
+            io_iterator_t childIterator;
+            if (IORegistryEntryGetChildIterator(service, kIOServicePlane, &childIterator)
+                == KERN_SUCCESS) {
+                io_service_t childService;
+                while ((childService = IOIteratorNext(childIterator))) {
+                    findBsdNamesRecursive(childService);
+                    IOObjectRelease(childService);
+                }
+                IOObjectRelease(childIterator);
+            }
+        };
+
+        findBsdNamesRecursive(usbDevice);
+
+        if (!bsdNames.empty()) {
+            struct statfs *mounts;
+            int num_mounts = getmntinfo(&mounts, MNT_NOWAIT);
+            if (num_mounts > 0) {
+                std::vector<std::string> paths;
+                for (const auto &bsdName : bsdNames) {
+                    std::string devPath = "/dev/" + bsdName;
+                    for (int i = 0; i < num_mounts; i++) {
+                        if (strcmp(mounts[i].f_mntfromname, devPath.c_str()) == 0) {
+                            paths.push_back(mounts[i].f_mntonname);
+                        }
+                    }
+                }
+                if (!paths.empty()) {
+                    storagePaths = paths;
+                }
+            }
         }
 
-        auto kind = Fw::getUSBDeviceTypeFrom(vid, pid);
-
-        // For standalone devices, use a unique key that includes the serial number
-        // to ensure each device gets its own entry instead of being grouped together
         std::string deviceKey = containerId;
-        if (Fw::isStandAloneDevice(vid, pid)) {
-            deviceKey = containerId + "_" + serial + "_" + std::to_string(vid) + "_" + std::to_string(pid);
+        if (Fw::isStandAloneDevice(vid.value(), pid.value())) {
+            deviceKey = containerId + "_" + serial + "_" + std::to_string(vid.value()) + "_" + std::to_string(pid.value());
         }
 
-        containerDevices[deviceKey].push_back(USBDevice { .kind =
-                                                                Fw::getUSBDeviceTypeFrom(vid, pid),
-                                                            .vid = vid,
-                                                            .pid = pid,
-                                                            .name = manuName + " " + productName,
-                                                            .serial = serial,
-                                                            .location = addr,
-                                                            .paths = std::nullopt,
-                                                            .port = serialPort,
-                                                            ._raw = "" });
-        if (!storagePaths.empty()) {
-            containerDevices[deviceKey].back().paths = storagePaths;
-        }
+        containerDevices[deviceKey].push_back(USBDevice{
+            .kind = Fw::getUSBDeviceTypeFrom(vid.value(), pid.value()),
+            .vid = static_cast<uint16_t>(vid.value()),
+            .pid = static_cast<uint16_t>(pid.value()),
+            .name = manuName + " " + productName,
+            .serial = serial,
+            .location = static_cast<uint32_t>(addr),
+            .paths = storagePaths,
+            .port = serialPort,
+            ._raw = "" });
+
         IOObjectRelease(usbDevice);
     }
-
-    /* Done, release the iterator */
     IOObjectRelease(iter);
 
     Fw::FreeWiliDevices fwDevices;
-    for (auto&& devices: containerDevices) {
-        if (auto result = Fw::FreeWiliDevice::fromUSBDevices(devices.second); result.has_value()) {
+    for (auto&& [key, devices] : containerDevices) {
+        if (auto result = Fw::FreeWiliDevice::fromUSBDevices(devices); result.has_value()) {
             fwDevices.push_back(result.value());
-        } else {
-            // TODO?
         }
     }
     return fwDevices;
 }
+
 
 // NOLINTEND
 #endif // __APPLE__
